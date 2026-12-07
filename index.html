@@ -107,9 +107,11 @@ const ready=()=>{bRec.disabled=!(consent.checked&&supported&&isSecureContext);if
 consent.addEventListener('change',()=>{if(consent.checked)store.set('consent','1');ready()});
 let stream=null,rec=null,chunks=[],tick=null,t0=0,lock=null,blob=null,url=null,recog=null,want=false,lastFinal='';
 ready();
+const isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
 if(!SR){trOn.disabled=true;trNote.textContent='这个浏览器没有自带语音识别，不能边录边转写。录完点「转写这段录音」就行。'}
+else if(isIOS){trOn.checked=false;trOn.disabled=true;store.set('tr','0');trNote.textContent='iPhone / iPad 上不能边录边转写：它会和录音抢麦克风，导致录音是空的。录完点「转写这段录音」就行。'}
 lang.value=store.get('lang')||'en-US';
-if(store.get('tr')==='1'&&SR){trOn.checked=true;$('#trBox').hidden=false}
+if(store.get('tr')==='1'&&SR&&!isIOS){trOn.checked=true;$('#trBox').hidden=false}
 if(tr.value)$('#trBox').hidden=false;
 
 async function wake(){try{if('wakeLock' in navigator)lock=await navigator.wakeLock.request('screen')}catch(e){}}
@@ -118,11 +120,15 @@ document.addEventListener('visibilitychange',()=>{if(stream&&document.visibility
 async function start(){
   try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:true}})}
   catch(e){stream=null;return say(e.name==='NotAllowedError'?'麦克风权限被拒绝：请在浏览器设置里允许这个网站使用麦克风。':'无法打开麦克风：'+e.message,true)}
-  const mime=['audio/webm;codecs=opus','audio/mp4','audio/aac','audio/webm'].find(m=>MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(m))||'';
+  const order=isIOS?['audio/mp4','audio/aac','audio/webm;codecs=opus','audio/webm']:['audio/webm;codecs=opus','audio/mp4','audio/aac','audio/webm'];
+  const mime=order.find(m=>MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(m))||'';
   try{rec=new MediaRecorder(stream,mime?{mimeType:mime}:undefined)}catch(e){release();return say('无法开始录音：'+e.message,true)}
-  chunks=[];rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};rec.onstop=finish;
+  const recStream=stream;
+  chunks=[];rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
+  // 停止后等录音器交出最后一批数据，再关麦克风；先关麦克风会让 Safari 交出空文件
+  rec.onstop=()=>{recStream.getTracks().forEach(t=>t.stop());finish()};
   stream.getTracks().forEach(t=>t.addEventListener('ended',()=>stop('麦克风被系统中断，已保存到目前为止的录音。')));
-  rec.start(1000);t0=Date.now();clock.textContent='00:00';
+  if(isIOS)rec.start();else rec.start(1000);t0=Date.now();clock.textContent='00:00';
   tick=setInterval(()=>{clock.textContent=fmt(Date.now()-t0)},250);
   bRec.classList.add('on');bRec.setAttribute('aria-label','停止录音');$('#out').hidden=true;
   say('录音中…');wake();
@@ -132,8 +138,9 @@ function release(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null
 function stop(msg){
   if(!stream)return;
   stopRecog();
-  if(rec&&rec.state!=='inactive')rec.stop();
-  release();clearInterval(tick);
+  if(rec&&rec.state!=='inactive'){try{rec.requestData()}catch(e){}rec.stop();stream=null}
+  else release();
+  clearInterval(tick);
   if(lock){lock.release().catch(()=>{});lock=null}
   bRec.classList.remove('on');bRec.setAttribute('aria-label','开始录音');
   say(msg||'已保存。可以回放、分享或下载。');
@@ -141,12 +148,17 @@ function stop(msg){
 function finish(){
   const type=(rec&&rec.mimeType)||'audio/webm';
   blob=new Blob(chunks,{type});
+  if(!blob.size){
+    blob=null;$('#out').hidden=true;
+    say('这次录音是空的，没有录到声音。请确认已允许本网站使用麦克风，录音时别切到其他 app 或锁屏，然后再录一次。',true);
+    return;
+  }
   if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(blob);
   $('#player').src=url;
   const d=new Date(),p=n=>String(n).padStart(2,'0');
   const ext=/mp4|aac/.test(type)?'m4a':'webm';
   const name='interview-'+d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+'-'+p(d.getHours())+p(d.getMinutes())+'.'+ext;
-  const dl=$('#dl');dl.href=url;dl.download=name;dl.textContent='下载（'+(blob.size/1048576).toFixed(1)+' MB）';
+  const dl=$('#dl');dl.href=url;dl.download=name;dl.textContent='下载（'+(blob.size<1048576?Math.max(1,Math.round(blob.size/1024))+' KB':(blob.size/1048576).toFixed(1)+' MB')+'）';
   const file=new File([blob],name,{type});
   const bs=$('#bShare');bs.hidden=!(navigator.canShare&&navigator.canShare({files:[file]}));
   bs.onclick=()=>navigator.share({files:[file],title:name}).catch(()=>{});
@@ -211,7 +223,8 @@ async function transcribe(b,label){
     wsay('转写完成，在下面的框里。点「复制最后一句作为题目」就能粘贴到排练室。');
     return text;
   }catch(e){
-    wsay('转写失败：'+(e&&e.message||e)+'。确认网络正常后再点一次；如果一直失败，换 Safari 或 Chrome 最新版再试。',true);
+    const msg=e&&e.message?e.message:'读不出这段录音（可能是空的，或者格式不支持）';
+    wsay('转写失败：'+msg+'。重新录一段再试；如果一直失败，用 Safari 最新版打开这个网址。',true);
   }finally{busy=false;bW.disabled=false}
 }
 bW.addEventListener('click',()=>{if(blob)transcribe(blob,'[录音 '+clock.textContent+'] ')});
