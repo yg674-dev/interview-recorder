@@ -57,18 +57,24 @@ textarea{width:100%;min-height:180px;margin-top:10px;font:inherit;font-size:16px
 
   <section class="card out" id="out" hidden>
     <audio id="player" controls playsinline></audio>
+    <button class="b dark" id="bWhisper">转写这段录音</button>
+    <p class="note" id="wNote">在手机上本机转写，不上传声音。第一次要下载约 80 MB 的语音模型（建议连 Wi-Fi），之后会缓存；一分钟的录音大约要转十几秒到半分钟，转写时别锁屏。</p>
     <div class="btns">
-      <button class="b dark" id="bShare" hidden>分享 / 存到文件</button>
+      <button class="b" id="bShare" hidden>分享 / 存到文件</button>
       <a class="b" id="dl" download>下载</a>
     </div>
   </section>
 
   <section class="card">
     <div class="row">
-      <label><input type="checkbox" id="trOn"> 转写</label>
+      <strong>转写</strong>
       <select id="lang" aria-label="转写语言"><option value="en-US">English</option><option value="zh-CN">中文</option></select>
     </div>
-    <p class="note" id="trNote">默认关闭。开启后，浏览器的语音识别可能把声音发到 Apple 或 Google 的云端处理。</p>
+    <p class="note">录完后点上面的「转写这段录音」，最稳定。</p>
+    <div class="row">
+      <label><input type="checkbox" id="trOn"> 边录边转写（浏览器自带）</label>
+    </div>
+    <p class="note" id="trNote">默认关闭。用的是浏览器自带的语音识别，可能把声音发到 Apple 或 Google 的云端；在 iPhone 上常常和录音抢麦克风，不能用时请改用「转写这段录音」。</p>
     <div id="trBox" hidden>
       <textarea id="tr" placeholder="转写内容，可以直接修改"></textarea>
       <div class="interim" id="interim"></div>
@@ -100,9 +106,10 @@ const ready=()=>{bRec.disabled=!(consent.checked&&supported&&isSecureContext);if
 consent.addEventListener('change',()=>{if(consent.checked)store.set('consent','1');ready()});
 let stream=null,rec=null,chunks=[],tick=null,t0=0,lock=null,blob=null,url=null,recog=null,want=false,lastFinal='';
 ready();
-if(!SR){trOn.disabled=true;lang.disabled=true;trNote.textContent='这个浏览器没有语音识别，转写不可用（录音不受影响）。'}
+if(!SR){trOn.disabled=true;trNote.textContent='这个浏览器没有自带语音识别，不能边录边转写。录完点「转写这段录音」就行。'}
 lang.value=store.get('lang')||'en-US';
 if(store.get('tr')==='1'&&SR){trOn.checked=true;$('#trBox').hidden=false}
+if(tr.value)$('#trBox').hidden=false;
 
 async function wake(){try{if('wakeLock' in navigator)lock=await navigator.wakeLock.request('screen')}catch(e){}}
 document.addEventListener('visibilitychange',()=>{if(stream&&document.visibilityState==='visible')wake()});
@@ -145,6 +152,70 @@ function finish(){
   $('#out').hidden=false;
 }
 bRec.addEventListener('click',()=>{stream?stop():start()});
+
+// ---- 录完在本机转写：Whisper（transformers.js，在浏览器里运行，声音不上传）----
+const TJS='https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
+const MODEL='onnx-community/whisper-base';
+let asrP=null,busy=false;
+const wNote=$('#wNote'),bW=$('#bWhisper');
+function wsay(m,err){wNote.textContent=m;wNote.style.color=err?'var(--red)':''}
+function getASR(){
+  if(!asrP){
+    const files={};
+    asrP=(async()=>{
+      const {pipeline,env}=await import(TJS);
+      env.allowLocalModels=false;
+      return pipeline('automatic-speech-recognition',MODEL,{dtype:'q8',device:'wasm',progress_callback:p=>{
+        if(p.status==='progress'&&p.total){files[p.file]=[p.loaded||0,p.total];
+          let a=0,b=0;for(const k in files){a+=files[k][0];b+=files[k][1]}
+          wsay('正在下载语音模型（只需一次）：'+(a/1048576).toFixed(0)+' / '+(b/1048576).toFixed(0)+' MB')}
+      }});
+    })();
+    asrP.catch(()=>{asrP=null});
+  }
+  return asrP;
+}
+async function toPCM(b){
+  const buf=await b.arrayBuffer();
+  const AC=window.AudioContext||window.webkitAudioContext;
+  let ab;
+  try{const c=new AC({sampleRate:16000});ab=await new Promise((ok,no)=>c.decodeAudioData(buf.slice(0),ok,no));c.close&&c.close()}
+  catch(e){
+    const c=new AC();const raw=await new Promise((ok,no)=>c.decodeAudioData(buf.slice(0),ok,no));c.close&&c.close();
+    const off=new OfflineAudioContext(1,Math.ceil(raw.duration*16000),16000);
+    const src=off.createBufferSource();src.buffer=raw;src.connect(off.destination);src.start();ab=await off.startRendering();
+  }
+  const ch0=ab.getChannelData(0);
+  if(ab.numberOfChannels<2)return ch0;
+  const ch1=ab.getChannelData(1),m=new Float32Array(ch0.length);
+  for(let i=0;i<m.length;i++)m[i]=(ch0[i]+ch1[i])/2;
+  return m;
+}
+async function transcribe(b,label){
+  if(busy)return;busy=true;bW.disabled=true;
+  try{
+    wsay('准备语音模型…');
+    const asr=await getASR();
+    wsay('正在读取录音…');
+    const pcm=await toPCM(b);
+    if(!pcm.length)throw new Error('录音是空的');
+    wsay('正在转写（'+Math.round(pcm.length/16000)+' 秒的录音），请稍等，别锁屏…');
+    await new Promise(r=>setTimeout(r,50));
+    const out=await asr(pcm,{language:lang.value==='zh-CN'?'chinese':'english',task:'transcribe',chunk_length_s:30,stride_length_s:5});
+    const text=(Array.isArray(out)?out.map(o=>o.text).join(' '):out.text||'').replace(/\s+/g,' ').trim();
+    if(!text){wsay('没有转出文字：录音里可能没有清楚的人声，或者语言选错了。',true);return ''}
+    lastFinal=text;
+    tr.value+=(tr.value&&!tr.value.endsWith('\n')?'\n':'')+(label||'')+text+'\n';
+    $('#trBox').hidden=false;tr.scrollTop=tr.scrollHeight;
+    wsay('转写完成，在下面的框里。点「复制最后一句作为题目」就能粘贴到排练室。');
+    return text;
+  }catch(e){
+    wsay('转写失败：'+(e&&e.message||e)+'。确认网络正常后再点一次；如果一直失败，换 Safari 或 Chrome 最新版再试。',true);
+  }finally{busy=false;bW.disabled=false}
+}
+bW.addEventListener('click',()=>{if(blob)transcribe(blob,'[录音 '+clock.textContent+'] ')});
+window.__selftest=async()=>{const r=await fetch('https://huggingface.co/datasets/Xenova/transformers.js-docs/resolve/main/jfk.wav');const b=await r.blob();$('#out').hidden=false;return transcribe(b,'[自测] ')};
+if(location.hash==='#selftest')window.__selftest();
 window.addEventListener('beforeunload',e=>{if(stream){e.preventDefault();e.returnValue=''}});
 
 function append(t){t=t.trim();if(!t)return;lastFinal=t;tr.value+=(tr.value&&!tr.value.endsWith('\n')?'\n':'')+'['+fmt(Date.now()-t0)+'] '+t+'\n';tr.scrollTop=tr.scrollHeight}
@@ -152,12 +223,16 @@ function startRecog(){
   if(!SR)return;stopRecog();
   const r=new SR();r.lang=lang.value;r.continuous=true;r.interimResults=true;
   r.onresult=e=>{let tmp='';for(let i=e.resultIndex;i<e.results.length;i++){const x=e.results[i];if(x.isFinal)append(x[0].transcript);else tmp+=x[0].transcript}interim.textContent=tmp};
-  r.onerror=e=>{if(e.error==='no-speech'||e.error==='aborted')return;trNote.textContent='转写出错：'+e.error+'（录音继续）';if(e.error!=='network')want=false};
+  r.onerror=e=>{
+    if(e.error==='no-speech'||e.error==='aborted')return;
+    const why={'not-allowed':'没有语音识别权限。iPhone 请到「设置 → 通用 → 键盘」打开「启用听写」，并允许本网站使用麦克风。','service-not-allowed':'浏览器不允许语音识别。iPhone 请到「设置 → 通用 → 键盘」打开「启用听写」，或在「设置 → Siri」里打开 Siri。','audio-capture':'麦克风正被录音占用，这台手机不能边录边转写。','network':'连不上语音识别服务。','language-not-supported':'这个语言不支持实时转写。'}[e.error]||('错误代码 '+e.error);
+    trNote.textContent='边录边转写停了：'+why+' 录音没受影响，录完点「转写这段录音」即可。';trNote.style.color='var(--red)';
+    if(e.error!=='network')want=false};
   r.onend=()=>{interim.textContent='';if(want&&recog===r&&stream){try{r.start()}catch(err){want=false}}};
   recog=r;want=true;try{r.start()}catch(e){want=false;recog=null;trNote.textContent='转写无法启动：'+e.message}
 }
 function stopRecog(){want=false;if(recog){try{recog.stop()}catch(e){}recog=null}interim.textContent=''}
-trOn.addEventListener('change',()=>{store.set('tr',trOn.checked?'1':'0');$('#trBox').hidden=!trOn.checked;if(trOn.checked){if(stream)startRecog()}else stopRecog()});
+trOn.addEventListener('change',()=>{store.set('tr',trOn.checked?'1':'0');$('#trBox').hidden=!trOn.checked&&!tr.value;if(trOn.checked){if(stream)startRecog()}else stopRecog()});
 lang.addEventListener('change',()=>{store.set('lang',lang.value);if(stream&&trOn.checked)startRecog()});
 async function copy(text,btn,label){
   try{await navigator.clipboard.writeText(text);btn.textContent='已复制'}
@@ -165,7 +240,7 @@ async function copy(text,btn,label){
   setTimeout(()=>btn.textContent=label,1500);
 }
 $('#bLast').addEventListener('click',()=>{
-  const lines=tr.value.trim().split('\n').map(l=>l.replace(/^\[\d\d:\d\d\]\s*/,'').trim()).filter(Boolean);
+  const lines=tr.value.trim().split('\n').map(l=>l.replace(/^\[[^\]]*\]\s*/,'').trim()).filter(Boolean);
   const last=lines[lines.length-1]||lastFinal;
   if(!last){$('#bLast').textContent='还没有转写内容';setTimeout(()=>$('#bLast').textContent='复制最后一句作为题目',1500);return}
   copy(last,$('#bLast'),'复制最后一句作为题目');
